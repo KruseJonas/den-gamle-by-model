@@ -1,0 +1,633 @@
+---
+title: "Den Gamle By: prognose for gæster 14 dage frem"
+lang: da
+format:
+  html:
+    embed-resources: true
+    toc: true
+jupyter: python3
+---
+
+Analysen følger CRISP-DM's seks faser. Hver kodecelle starter med `# Celle N`, så den kan gennemgås celle for celle.
+
+# 1. Business Understanding
+
+**Problemet.** Den Gamle By lægger vagter mindst 14 dage frem. Det bygger på gæstebudgettet, og køkkenet bruger antallet af gæster samme ugedag sidste år. Antallet af gæster svinger meget fra dag til dag, og helligdage og ferier flytter sig fra år til år. Rammer skønnet forkert, giver det spildtid og for store indkøb på stille dage og pres på personalet på travle dage.
+
+**Hvem bruger resultatet?** Afdelingslederne, der lægger vagtplaner og bestiller varer.
+
+**Hvad betyder succes?** At modellen rammer antallet af gæster pr. dag bedre end museets nuværende metode. Fejlen måles i gæster pr. dag, fordi det er en enhed, lederne forstår:
+
+- **MAE**: hvor mange gæster modellen i gennemsnit rammer forkert pr. dag.
+- **RMSE**: som MAE, men store fejl tæller mere. Store fejl på travle dage er dyre.
+
+**Hypotese (kritisk rationalisme).** Vi forsøger at falsificere hypotesen, ikke at bevise den. Kriteriet er skrevet ned, før modellerne testes:
+
+> **H1:** Den model, vi vælger med krydsvalidering på træningsdata, har lavere MAE på 2025 end sidste års tal (samme ugedag for 364 dage siden).
+>
+> **H1 er falsificeret**, hvis modellens MAE på 2025 er lig med eller højere end sidste års tal.
+
+Holder H1, er den ikke bevist, kun "ikke falsificeret endnu".
+
+**Kun variabler, der kendes 14 dage før.** Ellers kan modellen ikke bruges til vagtplanen.
+
+| Variabel | Kendes 14 dage før? |
+|---|---|
+| Ugedag, måned, helligdage, skoleferier, jul | Ja, det står i kalenderen |
+| Gæster samme ugedag sidste år | Ja |
+| Vejr (nedbør) | **Nej.** DMI's prognoser er gode ca. 10 dage frem. Vejret bruges derfor ikke i modellen (se afsnit 2.4) |
+
+**Modeller.** Alle modeller er bestemt her, før testen. Gæstetal er skæve (få meget travle dage), så hver metode prøves både med y = log(gæster) og med y = gæster.
+
+| Model | Rolle |
+|---|---|
+| Sidste års tal | Benchmark: museets nuværende metode |
+| Gennemsnit for måned og ugedag | Benchmark foreslået i casen |
+| OLS med alle variabler (log) | Fortolkning: hvor meget løfter fx en skoleferiedag? |
+| Forward stepwise, ridge og lasso (ISLP kap. 6), med og uden log | Prognose |
+
+Vi vælger den endelige model med krydsvalidering på træningsdata. Testdata (2025) bruges kun én gang til at teste H1.
+
+## Pakker
+
+Installer pakkerne. Det er kun nødvendigt første gang på en ny computer.
+
+```{python}
+# Celle 1: installér pakker (kun første gang)
+%pip install -q pandas numpy matplotlib pyarrow requests statsmodels scikit-learn
+```
+
+```{python}
+# Celle 2: hent pakkerne
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import requests
+import statsmodels.api as sm
+from statsmodels.stats.stattools import durbin_watson
+import sklearn.linear_model as skl
+import sklearn.model_selection as skm
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+```
+
+# 2. Data Understanding
+
+## 2.1 Billetdata
+
+Læg datafilerne i en mappe, der hedder data, ved siden af denne fil, eller ret stien i DATA.
+
+```{python}
+# Celle 3: indlæs de to filer
+DATA = "data/"
+
+logs = pd.read_parquet(DATA + "entranceLogs_anonymiseret_2023_2025.parquet")
+# dtype=str: itemNo er både tal (10056) og tekst (B00001). Som tekst kobles de ens.
+items = pd.read_csv(DATA + "itemNo.csv", dtype=str)
+logs.shape
+```
+
+Én række er én scanning ved indgangen.
+
+```{python}
+# Celle 4: de første rækker
+logs.head()
+```
+
+Kobl billettypen på hver scanning via itemNo. En left join beholder alle scanninger. `indicator=True` laver kolonnen `_merge`, der viser, om scanningen fandt sin billettype.
+
+```{python}
+# Celle 5: kobl billettypen på
+data = logs.merge(items, on="itemNo", how="left", indicator=True)
+data["_merge"].value_counts()
+```
+
+```{python}
+# Celle 6: hvilke billetnumre fandt ikke en billettype?
+print(data.loc[data["_merge"] == "left_only", "itemNo"].value_counts())
+print("Gæster uden billettype:", data.loc[data["_merge"] == "left_only", "guests"].sum())
+```
+
+210 scanninger (235 gæster, alle i 2023) har et billetnummer, der ikke står i itemNo.csv. De tælles stadig med i antallet af gæster, fordi gæsterne var der. De mangler kun en billettype.
+
+## 2.2 Datakvalitet
+
+Adgangstyper og rækker med negative gæster (manuelle rettelser).
+
+```{python}
+# Celle 7: adgangstyper og negative rækker
+print(data["entranceType"].value_counts())
+print("Negative rækker:", (data["guests"] < 0).sum())
+```
+
+Rettelserne beholdes, fordi de udligner fejl, når gæsterne lægges sammen pr. dag. Manuelle registreringer (Manual Entrance Regulation) er fx arrangementer, der tælles i hånden. De hører med i museets besøgstal.
+
+Læg gæsterne sammen pr. dag, og lav datoen om til en rigtig dato.
+
+```{python}
+# Celle 8: én række pr. dag
+dag = data.groupby("entranceDate")["guests"].sum().to_frame("gæster")
+dag.index = pd.to_datetime(dag.index)
+dag.head()
+```
+
+Tjek, at der er én række pr. kalenderdag. Giver cellen intet output, mangler der ingen dage.
+
+```{python}
+# Celle 9: mangler der dage?
+alle_dage = pd.date_range(dag.index.min(), dag.index.max())
+assert len(alle_dage) == len(dag), "Der mangler dage"
+```
+
+Kontrol mod årsregnskabet, der opgør 568.275 gæster i 2024.
+
+```{python}
+# Celle 10: kontroltal for 2024
+gæster_2024 = dag.loc["2024", "gæster"].sum()
+print(f"Data: {gæster_2024:,}   Regnskab: 568,275   Forskel: {568275 - gæster_2024:,} "
+      f"({(568275 - gæster_2024) / 568275 * 100:.1f} %)")
+```
+
+Data giver 601 færre gæster end regnskabet (0,1 %). Det kan fx være arrangementer, der er lagt til efter udtrækket. Forskellen er så lille, at vi regner data for pålidelige til formålet.
+
+## 2.3 Mønstre i besøget
+
+Gæster pr. måned for de tre største gæstetyper (gennemsnit for 2023–2025).
+
+```{python}
+# Celle 11: gæster pr. måned pr. gæstetype
+typer = data[data["category"].isin(["Dagsbillet", "Årskort", "Undervisningsadgang"])]
+måned_type = typer.groupby([pd.to_datetime(typer["entranceDate"]).dt.month, "category"])["guests"].sum().unstack() / 3
+
+ax = måned_type.plot(kind="bar", figsize=(10, 4))
+ax.set(title="Gæster pr. måned fordelt på gæstetype", xlabel="Måned", ylabel="Gæster pr. måned")
+plt.show()
+```
+
+Gæstetyperne kommer på forskellige tidspunkter. Dagsbilletter topper i juli og december (ferie og jul). Skoleklasser (undervisningsadgang) kommer mest i november og december og næsten ikke i juli. Årskortholdere kommer mest i december. Vi forudsiger alle gæster samlet, fordi det er det tal, bemandingen planlægges efter.
+
+```{python}
+# Celle 12: gæster pr. dag
+fig, ax = plt.subplots(figsize=(12, 4))
+ax.plot(dag.index, dag["gæster"])
+ax.set(title="Gæster pr. dag 2023–2025", xlabel="Dato", ylabel="Antal gæster")
+plt.show()
+```
+
+December skiller sig ud, men ikke alle dage i julen er travle. Juleaften og nytårsaften er stille:
+
+```{python}
+# Celle 13: dagene omkring jul og nytår
+jul = dag[(dag.index.month == 12) & (dag.index.day.isin([23, 24, 30, 31]))]
+# Én række pr. år og én kolonne pr. dato i december
+jul.pivot_table(index=jul.index.year, columns=jul.index.day, values="gæster")
+```
+
+Juleaften og nytårsaften har kun ca. 500–1.300 gæster, mens dagen før juleaften har ca. 4.000. De to dage får derfor deres egen variabel i afsnit 3.
+
+## 2.4 Vejret
+
+Nedbør (mm pr. døgn) hentes fra DMI's API for station 06072 nær Aarhus. Datoerne omregnes fra UTC til dansk tid. Vi bruger kun 2023–2024 (træningsdata) til at se på vejret.
+
+```{python}
+# Celle 14: hent nedbør fra DMI
+url = "https://opendataapi.dmi.dk/v2/climateData/collections/stationValue/items"
+params = {"stationId": "06072", "parameterId": "acc_precip", "timeResolution": "day",
+          "datetime": "2022-12-31T00:00:00Z/2026-01-01T00:00:00Z", "limit": 5000}
+
+svar = requests.get(url, params=params, timeout=30)
+svar.raise_for_status()
+rækker = [(f["properties"]["from"], f["properties"]["value"]) for f in svar.json()["features"]]
+vejr = pd.DataFrame(rækker, columns=["dato", "nedbør"])
+vejr["dato"] = pd.to_datetime(vejr["dato"], utc=True).dt.tz_convert("Europe/Copenhagen").dt.strftime("%Y-%m-%d")
+vejr["dato"] = pd.to_datetime(vejr["dato"])
+
+dag["nedbør"] = vejr.set_index("dato")["nedbør"]
+dag["nedbør"].describe()
+```
+
+```{python}
+# Celle 15: gæster på tørre dage og regnvejrsdage (2023–2024)
+træn_dage = dag[dag.index.year <= 2024]
+regn = np.where(træn_dage["nedbør"] >= 1, "Regn (mindst 1 mm)", "Tørt")
+træn_dage.groupby(regn)["gæster"].agg(["count", "median"])
+```
+
+Tabellen viser, om der kommer færre gæster på regnvejrsdage. Men det faktiske vejr kendes først bagefter, og DMI's prognoser er kun gode ca. 10 dage frem. Vagtplanen lægges 14 dage frem, så vejret tages **ikke** med i modellen. Ville vi teste modellen med det faktiske vejr, ville testen se bedre ud, end modellen kan være i praksis. Vejret er et forslag til en senere justering af planen, når der er under 10 dage til (se Deployment).
+
+# 3. Data Preparation
+
+## 3.1 Kalendervariabler
+
+Ugedag (0 = mandag, 1 = tirsdag, …, 5 = lørdag, 6 = søndag), måned og år.
+
+```{python}
+# Celle 16: ugedag, måned og år
+dag["ugedag"] = dag.index.dayofweek
+dag["måned"] = dag.index.month
+dag["år"] = dag.index.year
+```
+
+Helligdage i Danmark 2023–2025. Datoerne er skrevet ind fra kalenderen. Store bededag findes kun i 2023, fordi den blev afskaffet fra 2024.
+
+```{python}
+# Celle 17: helligdage
+helligdage = ["2023-01-01", "2023-04-06", "2023-04-07", "2023-04-09", "2023-04-10",
+              "2023-05-05", "2023-05-18", "2023-05-28", "2023-05-29", "2023-12-25", "2023-12-26",
+              "2024-01-01", "2024-03-28", "2024-03-29", "2024-03-31", "2024-04-01",
+              "2024-05-09", "2024-05-19", "2024-05-20", "2024-12-25", "2024-12-26",
+              "2025-01-01", "2025-04-17", "2025-04-18", "2025-04-20", "2025-04-21",
+              "2025-05-29", "2025-06-08", "2025-06-09", "2025-12-25", "2025-12-26"]
+
+dag["helligdag"] = dag.index.isin(pd.to_datetime(helligdage)).astype(int)
+dag["helligdag"].sum()
+```
+
+Skoleferier i Aarhus Kommune. Datoerne er skrevet ind fra kommunens ferieplan. Hver linje er (første feriedag, sidste feriedag).
+
+```{python}
+# Celle 18: skoleferier
+ferier = [("2022-12-22", "2023-01-02"),
+          ("2023-02-11", "2023-02-19"),
+          ("2023-04-01", "2023-04-10"),
+          ("2023-05-27", "2023-05-29"),
+          ("2023-06-24", "2023-08-13"),
+          ("2023-10-14", "2023-10-22"),
+          ("2023-12-22", "2024-01-03"),
+          ("2024-02-10", "2024-02-18"),
+          ("2024-03-23", "2024-04-01"),
+          ("2024-05-18", "2024-05-20"),
+          ("2024-06-29", "2024-08-11"),
+          ("2024-10-12", "2024-10-20"),
+          ("2024-12-21", "2025-01-02"),
+          ("2025-02-08", "2025-02-16"),
+          ("2025-04-12", "2025-04-21"),
+          ("2025-06-07", "2025-06-09"),
+          ("2025-06-28", "2025-08-10"),
+          ("2025-10-11", "2025-10-19"),
+          ("2025-12-23", "2026-01-04")]
+
+dag["skoleferie"] = 0
+for start, slut in ferier:
+    dag.loc[start:slut, "skoleferie"] = 1
+
+dag.groupby("år")["skoleferie"].sum()
+```
+
+Interaktioner: weekend i december, juledage (20.–31. december) og weekend i skoleferien. De lader effekten af én variabel afhænge af en anden. Juleaften og nytårsaften får deres egen variabel (se Celle 13).
+
+```{python}
+# Celle 19: weekend, interaktioner og juleaften/nytårsaften
+dag["weekend"] = (dag["ugedag"] >= 5).astype(int)
+dag["dec_weekend"] = ((dag["måned"] == 12) & (dag["weekend"] == 1)).astype(int)
+dag["juledage"] = ((dag["måned"] == 12) & (dag.index.day >= 20)).astype(int)
+dag["ferie_weekend"] = dag["skoleferie"] * dag["weekend"]
+dag["jul_nytår"] = ((dag["måned"] == 12) & (dag.index.day.isin([24, 31]))).astype(int)
+```
+
+## 3.2 Sidste års tal
+
+Antal gæster samme ugedag sidste år (364 dage før, altså præcis 52 uger). Det er både museets nuværende metode (benchmark) og en forklarende variabel i modellen. Tallet kendes altid på forhånd.
+
+```{python}
+# Celle 20: sidste års tal
+dag["sidste_år"] = dag["gæster"].shift(364)
+```
+
+## 3.3 X og y
+
+Ugedag og måned laves om til dummies. Mandag og januar er baseline. Vi laver to udgaver af y:
+
+- **log(gæster)**: effekterne bliver procentvise, og spredningen bliver mere ens for stille og travle dage.
+- **gæster**: fejlen måles direkte i den enhed, vagtplanen bruger.
+
+Sidste års tal følger y: på log-skala til log-modellerne og i gæster til de andre.
+
+```{python}
+# Celle 21: X og y i to udgaver
+X_df = pd.get_dummies(dag[["ugedag", "måned"]].astype(str), drop_first=True, dtype=float)
+for kolonne in ["helligdag", "skoleferie", "dec_weekend", "juledage", "ferie_weekend", "jul_nytår"]:
+    X_df[kolonne] = dag[kolonne]
+
+X_log = X_df.copy()
+X_log["log_sidste_år"] = np.log(dag["sidste_år"])
+X_gæster = X_df.copy()
+X_gæster["sidste_år"] = dag["sidste_år"]
+
+y_log = np.log(dag["gæster"])
+y_gæster = dag["gæster"]
+navne = X_log.columns.tolist()
+navne
+```
+
+## 3.4 Træning og test
+
+Data deles efter tid. **Træning: 2024. Test: 2025**, som kun bruges én gang til sidst. Det svarer til den virkelige brug: at forudsige en periode, modellen ikke har set.
+
+Casen foreslår at træne på 2023–2024. 2023 bruges her kun til at lave sidste års tal for 2024, fordi variablen ikke findes for 2023. Sidste års tal er museets egen metode og fanger mønstre, som kalenderen ikke fanger, fx arrangementer, der går igen samme uge hvert år. Vi vælger derfor at træne på ét år med variablen frem for to år uden den. Ulempen er færre træningsdage (366).
+
+```{python}
+# Celle 22: del data efter år
+træn = dag["år"] == 2024
+test = dag["år"] == 2025
+
+Xl_tr, Xl_te = X_log[træn].to_numpy(), X_log[test].to_numpy()
+Xg_tr, Xg_te = X_gæster[træn].to_numpy(), X_gæster[test].to_numpy()
+yl_tr, yl_te = y_log[træn].to_numpy(), y_log[test].to_numpy()
+yg_tr, yg_te = y_gæster[træn].to_numpy(), y_gæster[test].to_numpy()
+print(len(yl_tr), len(yl_te))
+```
+
+**Krydsvalidering med hele uger.** Nabodage ligner hinanden. Ligger tirsdag i træningen og onsdag i valideringen, ser modellen bedre ud, end den er. Derfor holdes hele uger samlet med `GroupKFold`, som casen foreslår: hver uge er én gruppe, og de 53 uger fordeles på 10 folds (30. og 31. december 2024 hører til uge 1 i 2025). Alle måneder er dermed med i træningen i hver fold.
+
+```{python}
+# Celle 23: folds med hele uger
+uger = dag.index[træn].strftime("%G-%V")   # fx "2024-07": år og ugenummer
+kfold = skm.GroupKFold(n_splits=10)
+print("Antal uger:", uger.nunique())
+```
+
+Sidste års tal kommer fra 2023, så det overlapper ikke med valideringsugerne. Modellen kan altså ikke "se" svaret gennem den variabel.
+
+# 4. Modeling
+
+## 4.1 Hvad betyder x-variablerne? (OLS på log-skala)
+
+OLS med alle variabler på log-skala. En koefficient b omregnes til procent med (e^b − 1) · 100. Fx betyder 0,3 ca. 35 % flere gæster, alt andet lige. For log(sidste års tal) bruges koefficienten direkte: når sidste år var 1 % højere, er i år ca. b % højere.
+
+```{python}
+# Celle 24: OLS med alle variabler
+ols = sm.OLS(yl_tr, sm.add_constant(Xl_tr)).fit()
+
+effekt = pd.DataFrame({"koefficient": ols.params[1:],
+                       "procent": (np.exp(ols.params[1:]) - 1) * 100,
+                       "p-værdi": ols.pvalues[1:]}, index=navne)
+print(f"R² = {ols.rsquared:.2f}")
+effekt.round(3)
+```
+
+Modellen forklarer 82 % af variationen i log(antal gæster). Alt andet lige giver en lørdag ca. 79 % flere gæster end en mandag, en helligdag ca. 48 % flere og en skoleferiedag ca. 73 % flere. Juleaften og nytårsaften giver ca. 70 % færre gæster. Koefficienten for log(sidste års tal) er ca. 0,41: når sidste år var 1 % højere, er i år ca. 0,4 % højere. Juledage og ferie-weekend er negative, fordi de justerer december- og weekend-effekterne: weekenderne løfter mindre i ferier, hvor hverdagene allerede er travle.
+
+Residualer mod forudsagte værdier og over tid. Punkterne bør ligge tilfældigt omkring 0 uden mønster.
+
+```{python}
+# Celle 25: residualplot
+resid = pd.Series(ols.resid, index=dag.index[træn])
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+ax1.scatter(ols.fittedvalues, resid, alpha=0.4)
+ax1.axhline(0, color="red")
+ax1.set(title="Residualplot", xlabel="Forudsagt log(gæster)", ylabel="Residual")
+ax2.plot(resid.index, resid.values)
+ax2.axhline(0, color="red")
+ax2.set(title="Residualer over tid (2024)", xlabel="Dato", ylabel="Residual")
+plt.show()
+```
+
+Autokorrelation: korrelationen mellem residualen i dag og i går (1) og samme dag ugen før (7). Durbin-Watson tæt på 2 betyder lidt autokorrelation, langt under 2 betyder positiv autokorrelation.
+
+```{python}
+# Celle 26: autokorrelation i residualerne
+print("Dag før:", round(resid.autocorr(1), 2), "  Ugen før:", round(resid.autocorr(7), 2),
+      "  Durbin-Watson:", round(durbin_watson(resid), 2))
+```
+
+Residualerne ligger omkring 0 uden tydelig tragtform. Log-transformationen har altså gjort spredningen mere ens for stille og travle dage. Der er dog autokorrelation tilbage (ca. 0,28 med dagen før og Durbin-Watson ca. 1,4): en dag, hvor modellen rammer for lavt, følges ofte af en dag, hvor den også rammer for lavt. Standardfejlene er derfor for små, og p-værdierne i Celle 24 skal tolkes forsigtigt (ISLP 3.3.3). Det betyder mindre for prognosen, som vurderes på testdata.
+
+## 4.2 Forward stepwise
+
+Funktionerne er de samme som i underviserens `credit-pipeline-kap6.qmd`: RSS for en OLS-model, forward stepwise og MSE på nye data.
+
+```{python}
+# Celle 27: værktøjer til forward stepwise
+def rss_ols(X, y, kolonner):
+    Xd = np.column_stack([np.ones(len(y)), X[:, list(kolonner)]])
+    beta, *_ = np.linalg.lstsq(Xd, y, rcond=None)
+    return np.sum((y - Xd @ beta) ** 2)
+
+def forward_stepwise(X, y):
+    p = X.shape[1]
+    valgt = []
+    sti = [()]
+    for _ in range(p):
+        kandidater = [j for j in range(p) if j not in valgt]
+        rss = [rss_ols(X, y, valgt + [j]) for j in kandidater]
+        valgt = valgt + [kandidater[int(np.argmin(rss))]]
+        sti.append(tuple(valgt))
+    return sti
+
+def mse_på_nye(X_tr, y_tr, X_te, y_te, kolonner):
+    Xd_tr = np.column_stack([np.ones(len(y_tr)), X_tr[:, list(kolonner)]])
+    Xd_te = np.column_stack([np.ones(len(y_te)), X_te[:, list(kolonner)]])
+    beta, *_ = np.linalg.lstsq(Xd_tr, y_tr, rcond=None)
+    return np.mean((y_te - Xd_te @ beta) ** 2)
+```
+
+Antallet af variabler vælges med krydsvalidering. Forward køres forfra på træningsdelen i hver fold, så valideringsugerne ikke påvirker, hvilke variabler der vælges. Funktionen tager X, y og ugerne som input, så den kan bruges til både log og gæster og igen i Celle 32.
+
+```{python}
+# Celle 28: vælg antal variabler med krydsvalidering
+def forward_cv(X, y, grupper):
+    fejl = np.zeros((10, X.shape[1] + 1))     # én række pr. fold, én kolonne pr. modelstørrelse
+    for f, (tr, va) in enumerate(kfold.split(X, y, groups=grupper)):
+        sti_f = forward_stepwise(X[tr], y[tr])
+        for k, kol in enumerate(sti_f):
+            fejl[f, k] = mse_på_nye(X[tr], y[tr], X[va], y[va], kol)
+    cv_mse = fejl.mean(axis=0)                # gennemsnit over de 10 folds
+    k_best = int(np.argmin(cv_mse))           # modelstørrelsen med lavest CV-fejl
+    sti = forward_stepwise(X, y)              # stien på alle data, funktionen fik
+    return list(sti[k_best]), cv_mse
+
+forward_log_kol, cv_mse_log = forward_cv(Xl_tr, yl_tr, uger)
+forward_gæster_kol, cv_mse_gæster = forward_cv(Xg_tr, yg_tr, uger)
+print("Log:", len(forward_log_kol), "variabler:", [navne[j] for j in forward_log_kol])
+print("Gæster:", len(forward_gæster_kol), "variabler")
+```
+
+```{python}
+# Celle 29: CV-fejl for hver modelstørrelse (log-modellen)
+fig, ax = plt.subplots(figsize=(8, 4))
+ax.plot(range(len(cv_mse_log)), cv_mse_log, "-o")
+ax.set(title="Forward stepwise: CV-fejl", xlabel="Antal variabler", ylabel="CV MSE (log-skala)")
+plt.show()
+```
+
+Log-modellen beholder alle 24 variabler, mens modellen uden log kun beholder 7. Med hele uger som folds er alle måneder med i træningen i hver fold, så månedsvariablerne kan bidrage.
+
+## 4.3 Ridge og lasso
+
+Ridge og lasso med standardisering i en pipeline. Straffen (alpha) vælges med krydsvalidering over de samme uge-folds. `groups=uger` fortæller `GridSearchCV`, hvilken uge hver dag hører til.
+
+```{python}
+# Celle 30: ridge og lasso med og uden log
+# Gitrene af alpha-værdier. 50 værdier jævnt fordelt på log-skala.
+ridge_gitter = 10 ** np.linspace(-2, 5, 50)
+lasso_gitter_log = 10 ** np.linspace(-6, 0, 50)      # log-y er små tal → små alpha
+lasso_gitter_gæster = 10 ** np.linspace(-1, 3, 50)   # y i gæster er store tal → større alpha
+
+def tun(navn, model, gitter, X, y, grupper):
+    cv = skm.GridSearchCV(Pipeline([("scaler", StandardScaler()), (navn, model)]),
+                          {navn + "__alpha": gitter},
+                          cv=kfold, scoring="neg_mean_squared_error")
+    cv.fit(X, y, groups=grupper)
+    return cv
+
+ridge_log = tun("ridge", skl.Ridge(), ridge_gitter, Xl_tr, yl_tr, uger)
+lasso_log = tun("lasso", skl.Lasso(max_iter=50_000), lasso_gitter_log, Xl_tr, yl_tr, uger)
+ridge_gæster = tun("ridge", skl.Ridge(), ridge_gitter, Xg_tr, yg_tr, uger)
+lasso_gæster = tun("lasso", skl.Lasso(max_iter=50_000), lasso_gitter_gæster, Xg_tr, yg_tr, uger)
+
+for navn, cv in [("Ridge log", ridge_log), ("Lasso log", lasso_log),
+                 ("Ridge gæster", ridge_gæster), ("Lasso gæster", lasso_gæster)]:
+    print(navn, "alpha =", round(list(cv.best_params_.values())[0], 4))
+```
+
+Lassos koefficienter for modellen uden log. Variabler med 0 er smidt ud. Koefficienterne er på den standardiserede skala, så de kan sammenlignes med hinanden: jo større tal, jo mere betyder variablen for prognosen.
+
+```{python}
+# Celle 31: lassos koefficienter (gæster)
+lasso_coef = lasso_gæster.best_estimator_.named_steps["lasso"].coef_
+pd.Series(lasso_coef, index=X_gæster.columns).round(1)
+```
+
+Sidste års tal betyder klart mest. Derefter kommer weekend i december, december, skoleferie og juleaften/nytårsaften (negativ). Lasso sætter de fleste ugedage og måneder til 0, fordi sidste års tal allerede bærer meget af ugedags- og sæsonmønstret.
+
+## 4.4 Valg af model med nested krydsvalidering
+
+Vi skal vælge én model, før testdata bruges. Det gøres på træningsdata, og alle modeller måles i gæster pr. dag.
+
+Der er en fælde: Forward har valgt sine variabler, og ridge og lasso har valgt deres alpha, med de samme folds. Bruger vi de samme folds igen til at sammenligne modellerne, ser de modeller, der har valgt mest, for gode ud. Derfor bruger vi **nested krydsvalidering** (ISLP kap. 6): I hver af de 10 ydre folds vælges variabler eller alpha forfra med en indre krydsvalidering, der kun bruger de 9 andre folds. Den ydre fold forudsiges bagefter af en model, der aldrig har set den. Log-forudsigelserne regnes tilbage til gæster med `np.exp`.
+
+Cellen tager ca. 1 minut, fordi alle modeller fittes mange gange.
+
+```{python}
+# Celle 32: nested krydsvalidering i gæster pr. dag
+def nested_cv_mae(metode, X, y, log):
+    forudsagt = np.zeros(len(y))
+    for tr, va in kfold.split(X, y, groups=uger):          # ydre folds
+        if metode == "forward":
+            # indre krydsvalidering vælger variablerne på de 9 andre folds
+            kol, _ = forward_cv(X[tr], y[tr], uger[tr])
+            forudsagt[va] = skl.LinearRegression().fit(X[tr][:, kol], y[tr]).predict(X[va][:, kol])
+        else:
+            # indre krydsvalidering vælger alpha på de 9 andre folds
+            navn, model, gitter = metode
+            forudsagt[va] = tun(navn, model, gitter, X[tr], y[tr], uger[tr]).predict(X[va])
+    if log:
+        forudsagt = np.exp(forudsagt)                        # tilbage til gæster
+    return np.mean(np.abs(yg_tr - forudsagt))                # MAE i gæster pr. dag
+
+ridge = ("ridge", skl.Ridge(), ridge_gitter)
+cv_tabel = pd.Series({
+    "Forward log": nested_cv_mae("forward", Xl_tr, yl_tr, True),
+    "Ridge log": nested_cv_mae(ridge, Xl_tr, yl_tr, True),
+    "Lasso log": nested_cv_mae(("lasso", skl.Lasso(max_iter=50_000), lasso_gitter_log), Xl_tr, yl_tr, True),
+    "Forward gæster": nested_cv_mae("forward", Xg_tr, yg_tr, False),
+    "Ridge gæster": nested_cv_mae(ridge, Xg_tr, yg_tr, False),
+    "Lasso gæster": nested_cv_mae(("lasso", skl.Lasso(max_iter=50_000), lasso_gitter_gæster), Xg_tr, yg_tr, False)})
+
+valgt = cv_tabel.idxmin()
+print("Valgt model:", valgt)
+cv_tabel.round(0).sort_values()
+```
+
+Lasso uden log har den laveste fejl (ca. 444 gæster pr. dag), tæt fulgt af ridge uden log. Modellerne uden log rammer generelt bedre end log-modellerne. Når en lille procentfejl regnes tilbage med `np.exp`, bliver den til mange gæster på de travleste dage, og `np.exp` af et gennemsnit på log-skala rammer systematisk lidt for lavt. Log-modellen bruges derfor til fortolkning (Celle 24) og modellen uden log til prognosen.
+
+Uden nested krydsvalidering ville forward uden log have set bedst ud, fordi dens variabler var valgt med de samme folds. Nested krydsvalidering fjerner den fordel. **Den valgte model, lasso uden log, er den, H1 testes på.**
+
+# 5. Evaluation
+
+## 5.1 Test én gang på 2025
+
+Nu bruges testdata for første og eneste gang. Alle modeller vises, men H1 afgøres alene af den model, der blev valgt i Celle 32.
+
+```{python}
+# Celle 33: fejl i gæster pr. dag på 2025
+def fejl_i_gæster(forudsagt):
+    forskel = yg_te - forudsagt
+    return np.mean(np.abs(forskel)), np.sqrt(np.mean(forskel ** 2))
+
+# Casens benchmark: gennemsnittet for samme måned og ugedag i træningsdata
+gns = dag[træn].groupby(["måned", "ugedag"])["gæster"].mean()
+gns_test = gns.loc[list(zip(dag.loc[test, "måned"], dag.loc[test, "ugedag"]))].to_numpy()
+
+forudsagt = {
+    "Sidste års tal (benchmark)": dag.loc[test, "sidste_år"].to_numpy(),
+    "Gns. måned og ugedag (benchmark)": gns_test,
+    "Forward log": np.exp(skl.LinearRegression().fit(Xl_tr[:, forward_log_kol], yl_tr)
+                          .predict(Xl_te[:, forward_log_kol])),
+    "Ridge log": np.exp(ridge_log.predict(Xl_te)),
+    "Lasso log": np.exp(lasso_log.predict(Xl_te)),
+    "Forward gæster": skl.LinearRegression().fit(Xg_tr[:, forward_gæster_kol], yg_tr)
+                         .predict(Xg_te[:, forward_gæster_kol]),
+    "Ridge gæster": ridge_gæster.predict(Xg_te),
+    "Lasso gæster": lasso_gæster.predict(Xg_te)}
+
+resultat = pd.DataFrame({navn: fejl_i_gæster(p) for navn, p in forudsagt.items()},
+                        index=["MAE", "RMSE"]).T.round(0)
+resultat
+```
+
+```{python}
+# Celle 34: holder H1?
+mae_model = resultat.loc[valgt, "MAE"]
+mae_bench = resultat.loc["Sidste års tal (benchmark)", "MAE"]
+print(f"{valgt}: MAE = {mae_model:.0f}   Sidste års tal: MAE = {mae_bench:.0f}")
+print("H1 er ikke falsificeret" if mae_model < mae_bench else "H1 er falsificeret")
+```
+
+Den valgte model (lasso uden log) rammer i gennemsnit ca. 377 gæster forkert pr. dag mod ca. 390 for sidste års tal, og dens RMSE er også lavere (ca. 541 mod 576). **H1 er altså ikke falsificeret.** Forbedringen er dog beskeden: ca. 13 gæster pr. dag eller ca. 3 %. Ridge uden log rammer næsten lige så godt (378). Log-modellerne slår ikke benchmarken, og casens benchmark (gennemsnit for måned og ugedag) er klart dårligere end sidste års tal. Museets nuværende metode er altså en stærk benchmark.
+
+```{python}
+# Celle 35: faktiske og forudsagte gæster i 2025
+fig, ax = plt.subplots(figsize=(12, 4))
+ax.plot(dag.index[test], yg_te, label="Faktiske gæster")
+ax.plot(dag.index[test], forudsagt[valgt], label=valgt)
+ax.plot(dag.index[test], dag.loc[test, "sidste_år"], label="Sidste års tal", alpha=0.6)
+ax.set(title="2025: faktiske og forudsagte gæster", xlabel="Dato", ylabel="Antal gæster")
+ax.legend()
+plt.show()
+```
+
+## 5.2 Hvor rammer modellen dårligst?
+
+Gennemsnitlig fejl i gæster pr. måned i 2025 for den valgte model og for sidste års tal.
+
+```{python}
+# Celle 36: fejl pr. måned
+fejl_dag = pd.Series(np.abs(yg_te - forudsagt[valgt]), index=dag.index[test])
+fejl_bench = pd.Series(np.abs(yg_te - dag.loc[test, "sidste_år"]), index=dag.index[test])
+pr_måned = pd.DataFrame({valgt: fejl_dag.groupby(fejl_dag.index.month).mean(),
+                         "Sidste års tal": fejl_bench.groupby(fejl_bench.index.month).mean()})
+
+ax = pr_måned.plot(kind="bar", figsize=(10, 4))
+ax.set(title="Gennemsnitlig fejl pr. måned (2025)", xlabel="Måned", ylabel="Fejl i gæster")
+plt.show()
+```
+
+```{python}
+# Celle 37: fejl på almindelige dage (0) og helligdage (1)
+pd.DataFrame({valgt: fejl_dag.groupby(dag.loc[test, "helligdag"]).mean(),
+              "Sidste års tal": fejl_bench.groupby(dag.loc[test, "helligdag"]).mean()}).round(0)
+```
+
+Modellen rammer dårligst i december (ca. 770 gæster forkert i gennemsnit), hvor der også er flest gæster, og bedst i januar og februar. Den slår sidste års tal mest i foråret og sommeren og på helligdage (ca. 690 mod 820 gæster). Det giver mening: helligdagene flytter sig fra år til år, og det fanger sidste års tal ikke. I december, januar, august og oktober er sidste års tal dog bedre. December er de travleste dage, hvor fejl koster mest, så her bør lederne bruge prognosen med ekstra forsigtighed.
+
+## 5.3 Residualer på testdata
+
+Er der stadig autokorrelation, når modellen bruges på 2025?
+
+```{python}
+# Celle 38: autokorrelation i testfejlene
+test_resid = pd.Series(yg_te - forudsagt[valgt], index=dag.index[test])
+print("Dag før:", round(test_resid.autocorr(1), 2), "  Ugen før:", round(test_resid.autocorr(7), 2))
+```
+
+Fejlene hænger sammen fra dag til dag. Modellen mangler altså noget, der varer flere dage i træk, fx vejr, arrangementer eller krydstogtskibe. Det er forslag til næste version.
+
+# 6. Deployment
+
+- **Brug i praksis:** Hver uge laves en prognose for dagen 14 dage frem ud fra kalenderen og sidste års tal. Prognosen er et beslutningsstøtteværktøj. Afdelingslederen bruger den sammen med sin egen viden om fx arrangementer og skoleklasser, der er booket.
+- **Vedligehold:** Helligdage og skoleferier skal skrives ind for hvert nyt år, og modellen bør trænes igen, når et nyt år er slut. Nogen skal have ansvaret for det (data governance).
+- **Næste skridt:** Når der er under 10 dage til, kan prognosen justeres med DMI's vejrudsigt. Krydstogtanløb, arrangementer og tyske sommerferier er oplagte nye variabler.
+- **Begrænsninger:** Modellen er trænet på ét år og testet på et andet. Nye forhold, fx aftenåbent i 2026, er ikke med i data. Gevinsten i forhold til museets metode er beskeden (ca. 3 %), så modellen bør afprøves ved siden af den nuværende metode, før den tages i brug.
